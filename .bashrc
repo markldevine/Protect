@@ -10,7 +10,7 @@
 # here, since multilingual X sessions would not work properly if LANG is over-
 # ridden in every subshell.
 
-test -s ~/..bash_aliases && . ~/.bash_aliases || true
+test -s ~/.bash_aliases && . ~/.bash_aliases || true
 
 set -o vi
 
