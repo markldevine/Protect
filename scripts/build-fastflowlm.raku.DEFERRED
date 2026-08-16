@@ -1,0 +1,161 @@
+#!/usr/bin/env raku
+use v6.d;
+use Cro::HTTP::Client;
+
+# --- Configuration ---
+my $BASE-DIR   = $*HOME.add('AI/LLMs/inference/FastFlowLM');
+my $REPO-URL   = 'https://github.com/ROCm/FastFlowLM.git';
+my $INSTALL-PREFIX = '/opt/fastflowlm';   # change to $HOME.add('.local') if you prefer user install
+
+sub MAIN(Bool :$force = False) {
+    say "Checking upstream FastFlowLM repository status...";
+    my $upstream = get-upstream-ref();
+    say "Upstream ref: $upstream\n";
+
+    my $local = get-local-ref();
+    say "Local ref   : { $local // 'None (no builds found)' }";
+
+    if $force || !$local || $local ne $upstream {
+        say "\nUpdate required. Starting build pipeline...";
+        build-fastflowlm($upstream);
+    } else {
+        say "\nFastFlowLM is up to date.";
+    }
+    print-summary();
+}
+
+# --- Core Logic ---
+sub get-upstream-ref(--> Str:D) {
+    my $client = Cro::HTTP::Client.new(
+        headers => [ 'User-Agent' => 'Raku-FastFlowLM-Builder' ]
+    );
+
+    # Prefer the latest release tag (more stable than raw HEAD for a shipping runtime)
+    try {
+        my $response = await $client.get('https://api.github.com/repos/ROCm/FastFlowLM/releases/latest');
+        my $json = await $response.body;
+        return $json<tag_name> // $json<tag>;   # e.g. "v1.0.1"
+    }
+
+    # Fallback to HEAD of main
+    if $! {
+        note "GitHub API failed ($!.message). Falling back to git ls-remote...";
+        my $proc = run 'git', 'ls-remote', '--tags', $REPO-URL, :out, :err;
+        if $proc.exitcode == 0 {
+            my @tags = $proc.out.lines.map({ .split(/\s+/)[1] }).grep({ /refs\/tags\/v/ });
+            return @tags.sort.tail.subst(/^refs\/tags\//, '') if @tags;
+        }
+        # Final fallback
+        my $proc2 = run 'git', 'ls-remote', $REPO-URL, 'HEAD', :out, :err;
+        if $proc2.exitcode == 0 && $proc2.out.get ~~ /^(\S+)/ {
+            return ~$0;
+        }
+        die "Unable to resolve upstream FastFlowLM ref.";
+    }
+}
+
+sub get-local-ref(--> Str) {
+    my $version-file = $BASE-DIR.add('builds/current/versions.txt');
+    return $version-file.f ?? $version-file.slurp.trim !! Nil;
+}
+
+sub build-fastflowlm($ref) {
+    my $dt = DateTime.now;
+    my $timestamp = sprintf("%04d%02d%02d%02d%02d", $dt.year, $dt.month, $dt.day, $dt.hour, $dt.minute);
+    my $build-name = "FastFlowLM_{$timestamp}";
+    my $target-dir = $BASE-DIR.add("builds/$build-name");
+
+    say "\n=== Building FastFlowLM ($build-name) ===";
+    $target-dir.mkdir;
+
+    # 1. Clone (recursive – submodules are required)
+    say " -> Cloning repository (recursive)...";
+    my $clone = run 'git', 'clone', '--recursive', '--branch', $ref, $REPO-URL, $target-dir.absolute, :out, :err;
+    # If $ref is a SHA rather than a tag, drop --branch
+    unless $clone.exitcode == 0 {
+        # Retry without --branch for raw SHAs
+        $clone = run 'git', 'clone', '--recursive', $REPO-URL, $target-dir.absolute, :out, :err;
+        if $clone.exitcode == 0 {
+            run 'git', '-C', $target-dir.absolute, 'checkout', $ref;
+            run 'git', '-C', $target-dir.absolute, 'submodule', 'update', '--init', '--recursive';
+        }
+    }
+    unless $clone.exitcode == 0 {
+        note " -> [ERROR] Git clone failed.";
+        return;
+    }
+
+    $target-dir.add('versions.txt').spurt($ref);
+
+    # 2. Configure + Build
+    my $src-dir   = $target-dir.add('src');
+    my $build-dir = $src-dir.add('build');
+    $build-dir.mkdir;
+    my $log-file  = $target-dir.add('build.log');
+    my $log-fh    = $log-file.open(:w);
+
+    say " -> Configuring with cmake --preset linux-default...";
+    my $conf = run 'cmake', '--preset', 'linux-default',
+                   '-S', $src-dir.absolute,
+                   '-B', $build-dir.absolute,
+                   :out($log-fh), :err($log-fh);
+
+    if $conf.exitcode == 0 {
+        say " -> Compiling...";
+        my $build = run 'cmake', '--build', $build-dir.absolute, '-j', :out($log-fh), :err($log-fh);
+        $log-fh.close;
+
+        if $build.exitcode == 0 {
+            say " -> Installing to $INSTALL-PREFIX ...";
+            my $install = run 'sudo', 'cmake', '--install', $build-dir.absolute,
+                              '--prefix', $INSTALL-PREFIX;
+            if $install.exitcode == 0 {
+                say " -> [SUCCESS] Build + install complete.";
+                update-symlinks($build-name);
+            } else {
+                note " -> [ERROR] cmake --install failed.";
+            }
+        } else {
+            note " -> [ERROR] Compilation failed. See $log-file";
+        }
+    } else {
+        $log-fh.close;
+        note " -> [ERROR] CMake configuration failed. See $log-file";
+    }
+}
+
+sub force-symlink($target-str, IO::Path $link-path) {
+    if $link-path.l || $link-path.e {
+        $link-path.unlink;
+    }
+    $link-path.parent.mkdir;
+    symlink($target-str, $link-path.absolute.Str);
+}
+
+sub update-symlinks($build-name) {
+    my $builds-dir = $BASE-DIR.add('builds');
+    force-symlink($builds-dir.add($build-name).absolute.Str, $builds-dir.add('current'));
+
+    # Stable command entry point
+    my $flm-bin = "$INSTALL-PREFIX/bin/flm";   # adjust if the install layout differs
+    force-symlink($flm-bin, $BASE-DIR.add('flm'));
+}
+
+sub print-summary() {
+    say "\n" ~ "=" x 50;
+    say " FASTFLOWLM RELEASES SUMMARY";
+    say "=" x 50;
+    my $builds-dir = $BASE-DIR.add('builds');
+    my $current = $builds-dir.add('current');
+    if $builds-dir.d {
+        my @builds = $builds-dir.dir.grep({ .d && .basename ~~ /^FastFlowLM_/ }).sort({ .basename });
+        for @builds -> $b {
+            my $is-active = ($current.e || $current.l) && ($b.resolve.absolute eq $current.resolve.absolute);
+            printf " %s %s\n", $b.basename, $is-active ?? "★ CURRENT" !! "";
+        }
+    } else {
+        say " No builds found.";
+    }
+    say "\nStable binary: ", $BASE-DIR.add('flm').absolute;
+    say "=" x 50;
+}
