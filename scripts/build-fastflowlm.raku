@@ -154,15 +154,18 @@ sub update-symlinks($build-name) {
     my $builds-dir = $BASE-DIR.add('builds');
     force-symlink($builds-dir.add($build-name).absolute.Str, $builds-dir.add('current'));
 
-    # Always install a known-good launcher (avoids upstream multiarch loop + symlink traps)
+    # Always install a known-good launcher (avoids upstream multiarch loop + symlink traps).
+    # q:to is NON-interpolating -> the bash body passes through verbatim, so the bash
+    # needs no escaping at all (real $, single braces). This is what broke the compiler
+    # before: the old code used the interpolating qq:to and hand-escaped \$ / \$\{\{...\}\}.
     my $launcher = "$INSTALL-PREFIX/flm";
-    $launcher.IO.spurt(qq:to/WRAPPER/);
+    $launcher.IO.spurt(q:to/LAUNCHER/);
     #!/bin/bash
-    SCRIPT_DIR="\$(cd "\$(dirname "\$(readlink -f "\${{BASH_SOURCE[0]}}"))" && pwd)"
-    export LD_LIBRARY_PATH="\$SCRIPT_DIR/lib:\${{LD_LIBRARY_PATH:-}}"
-    export XILINX_XRT="\$SCRIPT_DIR"
-    exec "\$SCRIPT_DIR/flm-real" "\$@"
-    WRAPPER
+    SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+    export LD_LIBRARY_PATH="$SCRIPT_DIR/lib:${LD_LIBRARY_PATH:-}"
+    export XILINX_XRT="$SCRIPT_DIR"
+    exec "$SCRIPT_DIR/flm-real" "$@"
+    LAUNCHER
     run 'sudo', 'chmod', '755', $launcher;
 
     # Stable user-facing command (real file, not a symlink into the prefix)
