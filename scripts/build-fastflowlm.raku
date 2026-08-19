@@ -7,8 +7,13 @@ my $BASE-DIR       = $*HOME.add('AI/LLMs/inference/FastFlowLM');
 my $INSTALL-PREFIX = '/opt/fastflowlm';          # change if you prefer $HOME/.local
 my $GITHUB-API     = 'https://api.github.com/repos/ROCm/FastFlowLM/releases/latest';
 my $USER-AGENT     = 'Raku-FastFlowLM-Builder';
+my $SERVICE        = 'flm-embed.service';        # user-level unit managed across the update
 
-sub MAIN(Bool :$force = False) {
+sub MAIN(
+    Bool :$force     = False,        # rebuild even if local version == latest
+    Bool :$no-service = False,       # never touch flm-embed.service (build + symlinks only)
+    Str  :$service   = $SERVICE,     # override the unit name to manage
+) {
     say "Checking upstream FastFlowLM release...";
     my %release = get-latest-release();
     my $tag     = %release<tag>;
@@ -21,12 +26,80 @@ sub MAIN(Bool :$force = False) {
     my $local = get-local-ref();
     say "Local ref      : { $local // 'None (no builds found)' }";
 
-    if $force || !$local || $local ne $tag {
-        say "\nUpdate required. Starting install pipeline...";
-        install-release($tag, $asset, $name);
-    } else {
-        say "\nFastFlowLM is up to date ($tag).";
+    # (1) Does a build need to happen?
+    my $needs-build = $force || !$local || $local ne $tag;
+    unless $needs-build {
+        say "\nFastFlowLM is up to date ($tag). Nothing to do.";
+        print-summary();
+        return;
     }
+
+    say "\nUpdate required -> $tag.";
+
+    # (2) A build is indicated. Plan: stop -> build -> symlinks -> start.
+    # We only touch the service if we're managing it AND it is currently running.
+    my $manage-service = !$no-service && svc-running($service);
+    my $interactive    = is-interactive();
+
+    # Build the human-readable plan (service steps only appear when we manage the service).
+    my @plan = @;
+    if $manage-service {
+        @plan.push("stop $service");
+    }
+    @plan.push("build: download + extract + install to $INSTALL-PREFIX");
+    @plan.push("adjust symbolic links (current -> new build, launchers)");
+    if $manage-service {
+        @plan.push("start $service");
+    }
+
+    say "\nPlanned actions:";
+    my $i = 0;
+    for @plan -> $step { say "  {++$i}. $step"; }
+
+    if $interactive {
+        # (2a) Interactive: require explicit approval before touching the running service.
+        say '';
+        say "This will { $manage-service ?? 'stop ' ~ $service ~ ', rebuild and restart it.' !! 'rebuild FastFlowLM (service not managed this run).' }";
+        printf "Proceed? [y/N]: ";
+        my $ans = $*IN.get;
+        # $ans is already lowercased via .lc, so no case flag is needed on the regex.
+        unless $ans && $ans.trim.lc ~~ /^ y | yes $/ {
+            say "Aborted by user. No changes made.";
+            print-summary();
+            return;
+        }
+    } else {
+        # (2b) Non-interactive (pipe / cron): proceed automatically.
+        say '\nNon-interactive (pipe/cron): proceeding automatically.';
+    }
+
+    my $was-running = $manage-service;
+    if $was-running {
+        say "\n-> Stopping $service (frees the NPU + releases the running binary)...";
+        svc-stop($service);
+    }
+
+    # Build + install + symlink adjustment. Returns True on success, False on any failure.
+    my $ok = install-release($tag, $asset, $name);
+
+    if $ok {
+        if $was-running {
+            say "-> Starting $service on the new version...";
+            svc-start($service);
+            svc-verify($service);
+        }
+    } else {
+        note "-> [ERROR] Build failed.";
+        if $was-running {
+            note "-> Restarting $service on the previous (still-on-disk) version so it is not left down.";
+            svc-start($service);
+            svc-verify($service);
+        }
+        note "-> Re-run to retry.";
+        print-summary();
+        die "FastFlowLM $tag build failed";
+    }
+
     print-summary();
 }
 
@@ -71,7 +144,37 @@ sub get-local-ref(--> Str) {
     return $version-file.f ?? $version-file.slurp.trim !! Nil;
 }
 
-sub install-release($tag, $url, $filename) {
+# --- Service management (user-level systemd unit) ---
+sub is-interactive(--> Bool) {
+    # $*IN.t is Raku's idiom for "is stdin a terminal".
+    # True for a real TTY; False under pipe / cron / file-redirect.
+    return $*IN.t;
+}
+
+sub svc-running(Str $name, --> Bool) {
+    return run('systemctl', '--user', 'is-active', '--quiet', $name, :out, :err).exitcode == 0;
+}
+
+sub svc-stop(Str $name) {
+    my $r = run 'systemctl', '--user', 'stop', $name, :out, :err;
+    if $r.exitcode != 0 {
+        note "   [warn] systemctl --user stop $name exited {$r.exitcode}";
+    }
+}
+
+sub svc-start(Str $name) {
+    my $r = run 'systemctl', '--user', 'start', $name, :out, :err;
+    if $r.exitcode != 0 {
+        note "   [ERROR] systemctl --user start $name exited {$r.exitcode}";
+    }
+}
+
+sub svc-verify(Str $name) {
+    my $active = run('systemctl', '--user', 'is-active', '--quiet', $name, :out, :err).exitcode == 0;
+    say "   $name is { $active ?? 'active' !! 'NOT active' }.";
+}
+
+sub install-release($tag, $url, $filename, --> Bool) {
     my $dt = DateTime.now;
     my $timestamp = sprintf("%04d%02d%02d%02d%02d",
         $dt.year, $dt.month, $dt.day, $dt.hour, $dt.minute);
@@ -87,7 +190,7 @@ sub install-release($tag, $url, $filename) {
     my $dl = run 'curl', '-L', '--fail', '-o', $archive.absolute, $url, :out, :err;
     unless $dl.exitcode == 0 {
         note " -> [ERROR] Download failed.";
-        return;
+        return False;
     }
 
     # 2. Extract
@@ -95,19 +198,17 @@ sub install-release($tag, $url, $filename) {
     my $extract-dir = $target-dir.add('extracted');
     $extract-dir.mkdir;
 
+    my $extract-cmd;
     given $filename {
-        when /:i \.tar\.gz$ | \.tgz$/ {
-            run 'tar', '-xzf', $archive.absolute, '-C', $extract-dir.absolute;
-        }
-        when /:i \.tar\.xz$/ {
-            run 'tar', '-xJf', $archive.absolute, '-C', $extract-dir.absolute;
-        }
-        when /:i \.zip$/ {
-            run 'unzip', '-q', $archive.absolute, '-d', $extract-dir.absolute;
-        }
-        default {
-            die "Unsupported archive type: $filename";
-        }
+        when /:i \.tar\.gz$ | \.tgz$/ { $extract-cmd = ['tar', '-xzf', $archive.absolute, '-C', $extract-dir.absolute]; }
+        when /:i \.tar\.xz$/          { $extract-cmd = ['tar', '-xJf', $archive.absolute, '-C', $extract-dir.absolute]; }
+        when /:i \.zip$/              { $extract-cmd = ['unzip', '-q',  $archive.absolute, '-d', $extract-dir.absolute]; }
+        default { die "Unsupported archive type: $filename"; }
+    }
+    my $ex = run |$extract-cmd, :out, :err;
+    unless $ex.exitcode == 0 {
+        note " -> [ERROR] Extract failed (exit {$ex.exitcode}).";
+        return False;
     }
 
     # 3. Locate the actual payload (handle nested single directory)
@@ -117,9 +218,8 @@ sub install-release($tag, $url, $filename) {
     # 4. Write version metadata
     $target-dir.add('versions.txt').spurt($tag);
 
-    # 5. Install into the chosen prefix
+    # 5. Install into the chosen prefix (rsync replaces files via rename -> safe for running procs)
     say " -> Installing to $INSTALL-PREFIX ...";
-    # Prefer rsync if available, otherwise cp -a
     my $install-ok = False;
     if run('which', 'rsync', :out, :err).exitcode == 0 {
         my $rs = run 'sudo', 'rsync', '-a', '--delete',
@@ -134,12 +234,12 @@ sub install-release($tag, $url, $filename) {
 
     unless $install-ok {
         note " -> [ERROR] Install to $INSTALL-PREFIX failed.";
-        return;
+        return False;
     }
 
     # 6. Update symlinks
     update-symlinks($build-name);
-    say " -> [SUCCESS] FastFlowLM $tag installed.";
+    return True;
 }
 
 sub force-symlink($target-str, IO::Path $link-path) {
