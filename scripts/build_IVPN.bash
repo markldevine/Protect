@@ -68,10 +68,36 @@ export IVPN_BUILD_SKIP_GLIBC_VER_CHECK=1
 echo "Compiling Electron GUI..."
 ./ui/References/Linux/build.sh -v "${LATEST_VER}"
 
-# 8. Output target binaries location for HitL approval
+# 8. Post-build HitL package: BEFORE snapshot, deploy commands (printed only), verify commands
+RPM_CLI="${WORKSPACE}/cli/References/Linux/_out_bin/amd64/ivpn-${LATEST_VER}-1.x86_64.rpm"
+RPM_UI="${WORKSPACE}/ui/References/Linux/_out_bin/amd64/ivpn-ui-${LATEST_VER}-1.x86_64.rpm"
+
 echo "--------------------------------------------------------"
 echo "Compilation Complete. RPM artifacts generated in:"
 echo "Daemon: ${WORKSPACE}/cli/References/Linux/_out_bin/"
 echo "GUI:    ${WORKSPACE}/ui/References/Linux/_out_bin/"
 echo "--------------------------------------------------------"
-echo "[HitL Request] Run 'sudo zypper in ${WORKSPACE}/cli/References/Linux/_out_bin/*.rpm' to deploy."
+
+# Read-only commands, but they must never abort the script under
+# set -euo pipefail (e.g. rpm -ql fails if a package is absent).
+set +e
+
+echo ""
+echo "=== BEFORE: installed packages ==="
+zypper search --installed-only --match-exact ivpn ivpn-ui
+echo ""
+echo "=== BEFORE: ivpn file timestamps ==="
+rpm -ql ivpn | xargs ls -log
+echo ""
+echo "=== BEFORE: ivpn-ui file timestamps ==="
+rpm -ql ivpn-ui | xargs ls -log
+
+echo ""
+echo "=== DEPLOY (copy/paste; NOT executed by this script) ==="
+echo "sudo rpm -Uvh ${RPM_CLI}"
+echo "sudo rpm -Uvh ${RPM_UI}"
+
+echo ""
+echo "=== VERIFY after install (copy/paste; NOT executed by this script) ==="
+echo "rpm -ql ivpn | xargs ls -log"
+echo "rpm -ql ivpn-ui | xargs ls -log"
