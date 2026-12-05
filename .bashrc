@@ -23,3 +23,5 @@ export RAKUBREW_HOME=/opt/rakubrew
 eval "$(/opt/rakubrew/bin/rakubrew init Bash)"
 
 EDITOR=vim
+
+export PATH=${PATH}:~/.local/bin
