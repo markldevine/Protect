@@ -6,18 +6,8 @@ use Cro::HTTP::Client;
 my $BASE-DIR = $*HOME.add('AI/LLMs/inference/llama.cpp');
 my $REPO-URL = 'https://github.com/ggerganov/llama.cpp.git';
 
-# Optimized hardware tuning flags for AMD Strix Halo (gfx1151) on openSUSE Tumbleweed
+# Hardware tuning flags for AMD Strix Halo (gfx1151) on openSUSE Tumbleweed
 my %BACKENDS = (
-    ROCm   => [
-        '-DCMAKE_BUILD_TYPE=Release',
-        '-DGGML_HIP=ON',
-        '-DGPU_TARGETS=gfx1151',
-        '-DGGML_HIP_NO_VMM=ON',
-        '-DGGML_HIP_ROCWMMA_FATTN=ON',
-        # Explicitly force the preprocessor to map your custom-compiled rocWMMA headers
-        '-DCMAKE_CXX_FLAGS=-I/opt/rocm/include',
-        '-DCMAKE_HIP_FLAGS=-I/opt/rocm/include'
-    ],
     Vulkan => [
         '-DCMAKE_BUILD_TYPE=Release',
         '-DGGML_VULKAN=ON'
